@@ -408,7 +408,7 @@ export function fundLink({ issue_url, amount_eth = "0.0005" }) {
     issue: uri,
     reward_eth: monto,
     who_signs: "The user, in their own wallet, on that page. Do not try to sign or send this transaction yourself.",
-    what_the_page_does: "Checks that the repository can pay (Mergit workflow, CI), then locks the ETH in the escrow on GIWA Sepolia and returns the `Bounty: #N` line to paste in the issue.",
+    what_the_page_does: "Checks that the repository can pay (Mergit workflow, CI), then locks the ETH in the escrow on GIWA Sepolia and returns the `Bounty: #N` line to paste in the pull request.",
     before_funding: [
       "The issue should state what done looks like as facts a machine can check (tests that pass, a function that returns X). Use the prompt `write_bounty_spec`.",
       "Label the issue `bounty` so it shows in the lists.",
