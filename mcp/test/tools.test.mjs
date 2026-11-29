@@ -20,11 +20,27 @@ test("parseIssue solo acepta issues de GitHub", () => {
   assert.equal(parseIssue("https://evil.com/github.com/a/b/issues/7"), null);
 });
 
-test("fundLink arma el enlace de /post y no firma nada", () => {
-  const r = fundLink({ issue_url: "https://github.com/a/b/issues/3", amount_eth: "0.0010" });
+test("fundLink arma el enlace de /post y no firma nada", async () => {
+  const r = await fundLink({ issue_url: "https://github.com/a/b/issues/3", amount_eth: "0.0010" }, { bounties: [] });
   assert.equal(r.link, "https://www.mergit.xyz/post?uri=https%3A%2F%2Fgithub.com%2Fa%2Fb%2Fissues%2F3&amount=0.001");
-  assert.throws(() => fundLink({ issue_url: "https://github.com/a/b", amount_eth: "1" }));
-  assert.throws(() => fundLink({ issue_url: "https://github.com/a/b/issues/3", amount_eth: "0" }));
+  assert.ok(r.what_the_page_does.includes("paste in the pull request"));
+  await assert.rejects(async () => fundLink({ issue_url: "https://github.com/a/b", amount_eth: "1" }, { bounties: [] }));
+  await assert.rejects(async () => fundLink({ issue_url: "https://github.com/a/b/issues/3", amount_eth: "0" }, { bounties: [] }));
+});
+
+test("fundLink advierte si el issue ya tiene un bounty vivo", async () => {
+  const now = Date.parse("2026-11-25T00:00:00Z");
+  const vivo = Math.floor(now / 1000) + 86400 * 5;
+  const bounties = [
+    { id: "42", escrow: "v1", amount: "500000000000000", deadline: vivo, uri: "https://github.com/a/b/issues/3", closed: false },
+  ];
+  const r = await fundLink({ issue_url: "https://github.com/a/b/issues/3", amount_eth: "0.0010" }, { bounties, now });
+  assert.ok(r.already_funded);
+  assert.equal(r.already_funded.length, 1);
+  assert.equal(r.already_funded[0].bounty, 42);
+  assert.equal(r.already_funded[0].escrow, "v1");
+  assert.equal(r.already_funded[0].reward_eth, "0.0005");
+  assert.ok(r.warning.includes("already has a live bounty"));
 });
 
 test("la lista deja fuera lo que no es un issue, lo vencido y lo pagado, y marca issues compartidos", async () => {
