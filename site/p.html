@@ -226,6 +226,8 @@ const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 const ESCROWS = [
   { v: "v1", address: "0xffcf206ce1474263aaa3336fb9c8bc3d632e5879", from: 3 },
   { v: "v2", address: "0x48d506080abdbed11f1acbe40f799301d9612ad5", from: 1 },
+  { v: "v3", address: "0x557ca3bae18c25438768ea2b5f8b7c1e57c4ecb0", from: 1 },
+  { v: "v4", address: "0x9968834566b8be8fb023e7c81e95597d713edf2b", from: 1 },
 ];
 
 const ABI = [
@@ -572,6 +574,7 @@ function taskCell(uri) {
 
 function tagFor(state) {
   if (state === "paid") return '<span class="tag good"><i></i>Paid</span>';
+  if (state === "credited") return '<span class="tag wait"><i></i>credited, waiting to be withdrawn</span>';
   if (state === "self") return '<span class="tag"><i></i>Self-funded</span>';
   if (state === "pending") return '<span class="tag wait"><i></i>Pending</span>';
   return '<span class="tag bad"><i></i>Unknown</span>';
@@ -809,6 +812,13 @@ async function load() {
         if (b.deadline && b.deadline <= ahora) continue;
         abiertos.push({ id, ...b });
       }
+      const credited = new Map();
+      for (const e of events) {
+        if (e.kind !== "PaymentCredited") continue;
+        const key = `${String(e.bountyId)}#${(e.to || "").toLowerCase()}`;
+        credited.set(key, BigInt(e.amount || 0));
+      }
+
       for (const e of events) {
         if (!esSuya(e.developer, e.time)) continue;
         if (Number(e.bountyId) < from) continue;
@@ -816,7 +826,14 @@ async function load() {
         const self = funder === want;
         const uri = (puestos.get(String(e.bountyId)) || {}).uri;
         const antigua = String(e.developer || "").toLowerCase() !== want;
-        if (e.kind === "BountySettled") paid.push({ ...e, v, funder, self, uri, antigua, state: self ? "self" : "paid" });
+        const dev = String(e.developer || "").toLowerCase();
+        const cr = v === "v4" ? credited.get(`${String(e.bountyId)}#${dev}`) : null;
+        const isCredited = cr !== undefined && cr !== null && cr === BigInt(e.paidToDeveloper || 0);
+
+        if (e.kind === "BountySettled") {
+          const state = isCredited ? "credited" : self ? "self" : "paid";
+          paid.push({ ...e, v, funder, self, uri, antigua, state });
+        }
         if (e.kind === "SettlementProposed") pending.push({ ...e, v, funder, self, uri, antigua, state: "pending" });
       }
     } catch {
@@ -864,7 +881,7 @@ async function load() {
 
   $("src").textContent = reached === ESCROWS.length ? "read from the chain" : "partially read";
   $("paid-note").textContent = reached !== ESCROWS.length
-    ? "One of the two escrows did not answer, so this list may be incomplete. Reload in a moment."
+    ? "One of the escrows did not answer, so this list may be incomplete. Reload in a moment."
     : claim.source === "profile"
       ? "The record follows every address this login has published, not just today's. Change the address in your README and what you were already paid stays here."
       : "Payments made before this login was claimed may have gone to a different address, and would not appear here. The record follows the wallet in the registry, not the person.";
