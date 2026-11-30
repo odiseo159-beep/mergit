@@ -90,6 +90,7 @@ h2+p{margin-top:10px;color:var(--mute);font-size:14.5px;line-height:1.6;max-widt
 .tag.good{color:var(--ok);border-color:#1d4430}.tag.good i{background:var(--ok)}
 .tag.bad{color:var(--red);border-color:#4a1d1d}.tag.bad i{background:var(--red)}
 .tag.wait{color:var(--warn);border-color:#4a3c14}.tag.wait i{background:var(--warn)}
+.credit-wait{margin-top:5px;color:var(--dim);font-size:11px;letter-spacing:.04em;line-height:1.4;text-transform:none}
 
 table{width:100%;border-collapse:collapse;font-family:var(--mono);font-size:13px;margin-top:20px}
 th{text-align:left;font-weight:500;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--mute);
@@ -218,14 +219,19 @@ const EXPLORER = "https://sepolia-explorer.giwa.io";
 const GH = "https://api.github.com";
 const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 
-// Los dos escrows. La v1 guarda la historia de pagos; la v2 suma la ventana de
-// objeción. Un perfil honesto tiene que mirar los dos y decir cuál fue cuál.
+// Los cuatro escrows. La v1 guarda la historia de pagos; la v2 suma la ventana de
+// objeción; la v3 la hereda; la v4 añade que un pago aprobado cuya entrega falla no
+// se atasca, queda acreditado en `owed` y su dueño lo saca con `withdrawTo`. Un
+// perfil honesto tiene que mirar los cuatro y decir cuál fue cuál, y cuándo un pago
+// quedó acreditado en vez de entregado.
 // `from` es el primer bounty con un pull request real detrás: en la v1 los dos
 // primeros fueron pruebas del contrato el 31-jul, sin trabajo que pagar, y no
 // cuentan como historial de nadie. Es la misma regla que aplica media/live.js.
 const ESCROWS = [
   { v: "v1", address: "0xffcf206ce1474263aaa3336fb9c8bc3d632e5879", from: 3 },
   { v: "v2", address: "0x48d506080abdbed11f1acbe40f799301d9612ad5", from: 1 },
+  { v: "v3", address: "0x557ca3bae18c25438768ea2b5f8b7c1e57c4ecb0", from: 1 },
+  { v: "v4", address: "0x9968834566b8be8fb023e7c81e95597d713edf2b", from: 1 },
 ];
 
 const ABI = [
@@ -572,6 +578,7 @@ function taskCell(uri) {
 
 function tagFor(state) {
   if (state === "paid") return '<span class="tag good"><i></i>Paid</span>';
+  if (state === "credited") return '<span class="tag wait"><i></i>Credited</span>';
   if (state === "self") return '<span class="tag"><i></i>Self-funded</span>';
   if (state === "pending") return '<span class="tag wait"><i></i>Pending</span>';
   return '<span class="tag bad"><i></i>Unknown</span>';
@@ -686,7 +693,7 @@ function renderPayments(wallet, paid, pending, abiertos) {
     return `<tr>
       <td><b>#${esc(e.bountyId)}</b></td>
       <td>${taskCell(e.uri)}</td>
-      <td>${tagFor(e.state)}</td>
+      <td>${tagFor(e.state)}${e.credited ? '<div class="credit-wait">waiting to be withdrawn</div>' : ""}</td>
       <td>${funderCell(e)}</td>
       <td class="amount">${amount}</td>
       <td>${fee}</td>
@@ -798,6 +805,20 @@ async function load() {
         funders.set(String(e.bountyId), (e.funder ?? "").toLowerCase());
         puestos.set(String(e.bountyId), { uri: e.metadataURI, deadline: Number(e.deadline || 0), v });
       }
+      // Pagos acreditados en vez de entregados (v4). Cuando `finalize` no puede
+      // entregar el ETH al desarrollador, el contrato liquida igual pero deja el
+      // monto en `owed` y emite PaymentCredited(bountyId, developer, payout): el
+      // dinero es suyo, pero está esperando un withdrawTo, no en su billetera. Un
+      // PaymentCredited al feeRecipient o al funder (un refund que tampoco se pudo
+      // entregar) no es este caso; abajo se exige que vaya al desarrollador por el
+      // payout íntegro del mismo bounty. Las v1–v3 no emiten este evento.
+      const acreditados = new Map();
+      for (const e of events) {
+        if (e.kind !== "PaymentCredited") continue;
+        const lista = acreditados.get(String(e.bountyId)) ?? [];
+        lista.push({ to: String(e.to ?? "").toLowerCase(), amount: BigInt(e.amount ?? 0n) });
+        acreditados.set(String(e.bountyId), lista);
+      }
       // Un bounty sigue abierto si nadie lo liquidó ni lo devolvió y el plazo no venció.
       const cerrados = new Set();
       for (const e of events) {
@@ -816,7 +837,15 @@ async function load() {
         const self = funder === want;
         const uri = (puestos.get(String(e.bountyId)) || {}).uri;
         const antigua = String(e.developer || "").toLowerCase() !== want;
-        if (e.kind === "BountySettled") paid.push({ ...e, v, funder, self, uri, antigua, state: self ? "self" : "paid" });
+        if (e.kind === "BountySettled") {
+          // Acreditado = este settlement dejó su payout íntegro en `owed` del
+          // desarrollador en vez de entregarlo. Se muestra como tal, no como pagado.
+          const dev = String(e.developer || "").toLowerCase();
+          const credited = (acreditados.get(String(e.bountyId)) ?? [])
+            .some((c) => c.to === dev && c.amount === BigInt(e.paidToDeveloper ?? 0n));
+          const state = credited ? "credited" : self ? "self" : "paid";
+          paid.push({ ...e, v, funder, self, uri, antigua, credited, state });
+        }
         if (e.kind === "SettlementProposed") pending.push({ ...e, v, funder, self, uri, antigua, state: "pending" });
       }
     } catch {
@@ -849,8 +878,10 @@ async function load() {
     : distinctFunders.size === 0 ? "nobody else has funded this work yet" : "wallets other than this one";
 
   $("s-count").textContent = String(earned.length);
+  const creditedCount = earned.filter((e) => e.credited).length;
   $("s-count-sub").textContent = [
     stillPending.length ? `${stillPending.length} waiting out a challenge window` : "",
+    creditedCount ? `${creditedCount} credited, waiting to be withdrawn` : "",
     selfFunded ? `${selfFunded} self-funded, not counted` : "",
   ].filter(Boolean).join(" · ") || "paid by somebody else";
   if (claim.source === "profile") {
@@ -864,7 +895,7 @@ async function load() {
 
   $("src").textContent = reached === ESCROWS.length ? "read from the chain" : "partially read";
   $("paid-note").textContent = reached !== ESCROWS.length
-    ? "One of the two escrows did not answer, so this list may be incomplete. Reload in a moment."
+    ? `${ESCROWS.length - reached} of the ${ESCROWS.length} escrows did not answer, so this list may be incomplete. Reload in a moment.`
     : claim.source === "profile"
       ? "The record follows every address this login has published, not just today's. Change the address in your README and what you were already paid stays here."
       : "Payments made before this login was claimed may have gone to a different address, and would not appear here. The record follows the wallet in the registry, not the person.";
