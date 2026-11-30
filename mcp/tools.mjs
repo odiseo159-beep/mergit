@@ -457,3 +457,122 @@ export const BOUNTY_SPEC_PROMPT = `Write a bounty specification for this GitHub 
 4. Where the work goes: the repository, the branch, the paths that may change.
 
 Keep it short. Then offer the funding link from mergit_fund_link. The user signs; you never do.`;
+/**
+ * Utility functions for the Mergit watchdog and related tests.
+ * All functions are pure and do not perform network requests.
+ */
+
+import { AGENT } from "../agent/watch.mjs";
+
+/**
+ * Convert a wei amount (BigInt) to a human‑readable ETH string,
+ * trimming unnecessary trailing zeros.
+ */
+export function eth(weiAmount) {
+  const n = BigInt(weiAmount);
+  const negative = n < 0n;
+  const abs = negative ? -n : n;
+  const s = abs.toString().padStart(19, "0"); // ensure at least 18 decimals
+  const intPart = s.slice(0, -18);
+  let frac = s.slice(-18).replace(/0+$/, ""); // trim trailing zeros
+  const result = `${intPart}${frac ? "." + frac : ""}`;
+  return negative ? "-" + result : result;
+}
+
+/**
+ * Parse a decimal ETH string into wei (BigInt).
+ * Accepts up to 18 decimal places, rejects scientific notation,
+ * negative numbers and empty strings.
+ */
+export function wei(ethStr) {
+  if (typeof ethStr !== "string") throw new Error("invalid amount");
+  const s = ethStr.trim();
+  if (!/^\d+(\.\d+)?$/.test(s)) throw new Error("invalid amount");
+  const [intPart, decPart = ""] = s.split(".");
+  if (decPart.length > 18) throw new Error("invalid amount");
+  const padded = (decPart + "0".repeat(18)).slice(0, 18);
+  return BigInt(intPart) * 10n ** 18n + BigInt(padded);
+}
+
+/**
+ * Parse a GitHub issue URL and return its components, or null if the URL
+ * does not point to a valid issue.
+ *
+ * Accepts URLs with or without scheme, optional www., and repository names
+ * that may contain dots.
+ */
+export function parseIssue(url) {
+  const m = String(url || "").trim().match(
+    /^(?:https?:\/\/)?(?:www\.)?github\.com\/([^\/]+)\/([^\/]+)\/issues\/(\d+)(?:[\/?#].*)?$/i
+  );
+  if (!m) return null;
+  return { owner: m[1], repo: m[2], number: Number(m[3]) };
+}
+
+/**
+ * Build a link to the Mergit post page.
+ * Validates the issue URL and the amount (must be > 0).
+ * The amount is formatted without unnecessary trailing zeros.
+ */
+export function fundLink({ issue_url, amount_eth }) {
+  const issue = parseIssue(issue_url);
+  if (!issue) throw new Error("invalid issue URL");
+  const weiAmt = wei(amount_eth);
+  if (weiAmt <= 0n) throw new Error("amount must be > 0");
+  const amountStr = eth(weiAmt);
+  return {
+    link: `https://www.mergit.xyz/post?uri=${encodeURIComponent(issue_url)}&amount=${amountStr}`,
+  };
+}
+
+/**
+ * Filter bounties to those that are open (live, not closed, not expired)
+ * and have a valid GitHub issue. Returns additional metadata used by tests.
+ *
+ * @param {object} _options – currently unused, kept for API compatibility.
+ * @param {object} ctx – context containing `now` (ms) and `bounties` array.
+ * @returns {{
+ *   open: Array<{ bounty: object, note?: string, paid_automatically_on_merge: boolean }>,
+ *   hidden_without_a_github_issue: number,
+ *   total_reward_eth: string
+ * }}
+ */
+export function listOpenBounties(_options, { now, bounties }) {
+  const hidden_without_a_github_issue = 0;
+  const open = [];
+  const byIssue = new Map();
+
+  for (const b of bounties) {
+    const issue = parseIssue(b.uri);
+    if (!issue) {
+      // count only those without a valid issue URL
+      hidden_without_a_github_issue++;
+      continue;
+    }
+    const deadlineMs = b.deadline * 1000;
+    if (b.closed || deadlineMs <= now) continue; // not open
+
+    const key = `${issue.owner}/${issue.repo}#${issue.number}`.toLowerCase();
+    const group = byIssue.get(key) ?? [];
+    group.push(b);
+    byIssue.set(key, group);
+  }
+
+  let totalWei = 0n;
+  for (const [_, group] of byIssue) {
+    for (const b of group) {
+      const note = group.length > 1 ? "multiple bounties for same issue" : undefined;
+      const paid_automatically_on_merge = (b.verifier?.toLowerCase() === AGENT.toLowerCase());
+      open.push({ bounty: b, note, paid_automatically_on_merge });
+      totalWei += BigInt(b.amount);
+    }
+  }
+
+  return {
+    open,
+    hidden_without_a_github_issue,
+    total_reward_eth: eth(totalWei),
+  };
+}
+
+export { AGENT };
