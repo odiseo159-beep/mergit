@@ -396,25 +396,54 @@ export async function builderRecord({ login }) {
 
 // ─────────────────────── 5 · Preparar un bounty (firma el humano) ───────────────────────
 
-export function fundLink({ issue_url, amount_eth = "0.0005" }) {
+export async function fundLink({ issue_url, amount_eth = "0.0005" }) {
   const issue = parseIssue(issue_url);
   if (!issue) throw new Error("a bounty pays for one GitHub issue: give a link like https://github.com/owner/repo/issues/12");
   const monto = eth(wei(amount_eth));
   if (wei(monto) === 0n) throw new Error("the amount must be more than zero");
   const uri = `https://github.com/${issue.owner}/${issue.repo}/issues/${issue.number}`;
   const link = `${SITE}/post?` + new URLSearchParams({ uri, amount: monto }).toString();
-  return {
+  const out = {
     link,
     issue: uri,
     reward_eth: monto,
     who_signs: "The user, in their own wallet, on that page. Do not try to sign or send this transaction yourself.",
-    what_the_page_does: "Checks that the repository can pay (Mergit workflow, CI), then locks the ETH in the escrow on GIWA Sepolia and returns the `Bounty: #N` line to paste in the issue.",
+    what_the_page_does: "Checks that the repository can pay (Mergit workflow, CI), then locks the ETH in the escrow on GIWA Sepolia and returns the `Bounty: #N` line. That line goes in the pull request that claims the bounty, not in the issue.",
+    // null = no se pudo leer la cadena; [] = se leyó y no hay ninguno vivo.
+    already_funded: [],
     before_funding: [
       "The issue should state what done looks like as facts a machine can check (tests that pass, a function that returns X). Use the prompt `write_bounty_spec`.",
       "Label the issue `bounty` so it shows in the lists.",
       `If the repository is not connected yet: ${SITE}/start`,
     ],
   };
+
+  // Mergit es un bounty por issue, y /post ya lo bloquea; avisar antes evita que
+  // alguien firme un duplicado. Se leen los bounties vivos de la cadena y se
+  // buscan los que apuntan a este issue. Se usa la forma de `listBounties` que
+  // LANZA si un explorador no responde: una caída no se puede confundir con "no
+  // hay bounty", que es justo lo que llevó a los dos bounties del 26 de noviembre.
+  try {
+    const todos = (await Promise.all(
+      Object.values(ESCROWS).map((e) => listBounties({ address: e.address })),
+    )).flat();
+    const yaVivos = todos.filter((b) => isLive(b) && pointsAtIssue(b.uri, issue.owner, issue.repo, issue.number));
+    out.already_funded = yaVivos.map((b) => ({
+      bounty: Number(b.id),
+      escrow: b.escrow,
+      reward_eth: eth(b.amount),
+      deadline: new Date(b.deadline * 1000).toISOString(),
+    }));
+    if (yaVivos.length) {
+      out.warning = "This issue already has a live bounty. Mergit pays one bounty per issue: the first merged pull request takes it, so a second bounty here would just lock ETH nobody can claim. Pick another issue, or fund this one only if you mean to top it up knowingly.";
+    }
+  } catch (e) {
+    // La cadena no se pudo leer: se devuelve el enlace igual, pero sin afirmar
+    // que el issue está libre.
+    out.already_funded = null;
+    out.note = `Could not read the chain to check for an existing bounty (${e.message}): fund with care, this issue may already have one.`;
+  }
+  return out;
 }
 
 // ─────────────────────── 6 · Poder cobrar ───────────────────────
