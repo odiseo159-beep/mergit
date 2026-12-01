@@ -218,14 +218,19 @@ const EXPLORER = "https://sepolia-explorer.giwa.io";
 const GH = "https://api.github.com";
 const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 
-// Los dos escrows. La v1 guarda la historia de pagos; la v2 suma la ventana de
-// objeción. Un perfil honesto tiene que mirar los dos y decir cuál fue cuál.
+// Los cuatro escrows. La v1 guarda la historia de pagos; la v2 suma la ventana
+// de objeción; la v3 el plazo extensible; la v4 acredita lo que no puede
+// entregarse. Un perfil honesto tiene que mirar los cuatro y decir cuál fue cuál.
 // `from` es el primer bounty con un pull request real detrás: en la v1 los dos
 // primeros fueron pruebas del contrato el 31-jul, sin trabajo que pagar, y no
 // cuentan como historial de nadie. Es la misma regla que aplica media/live.js.
+// v3 y v4 llevan en pruebas internas desde su despliegue, sin pull requests
+// reales todavía, así que para ellos `from` es 1: todo su historial cuenta.
 const ESCROWS = [
   { v: "v1", address: "0xffcf206ce1474263aaa3336fb9c8bc3d632e5879", from: 3 },
   { v: "v2", address: "0x48d506080abdbed11f1acbe40f799301d9612ad5", from: 1 },
+  { v: "v3", address: "0x557ca3bae18c25438768ea2b5f8b7c1e57c4ecb0", from: 1 },
+  { v: "v4", address: "0x9968834566b8be8fb023e7c81e95597d713edf2b", from: 1 },
 ];
 
 const ABI = [
@@ -574,6 +579,10 @@ function tagFor(state) {
   if (state === "paid") return '<span class="tag good"><i></i>Paid</span>';
   if (state === "self") return '<span class="tag"><i></i>Self-funded</span>';
   if (state === "pending") return '<span class="tag wait"><i></i>Pending</span>';
+  // v4 approved the payment but could not deliver it: the amount is owed and
+  // waits for a withdrawal. It is neither paid (nothing left) nor pending (the
+  // challenge window already closed), so it gets its own label.
+  if (state === "credited") return '<span class="tag wait"><i></i>Credited, waiting to be withdrawn</span>';
   return '<span class="tag bad"><i></i>Unknown</span>';
 }
 
@@ -681,7 +690,12 @@ function renderPayments(wallet, paid, pending, abiertos) {
   }
   const rows = [...pending, ...paid].map((e) => {
     const when = e.time ? day(e.time) : "";
-    const amount = e.paidToDeveloper ? `${eth(e.paidToDeveloper)} ETH` : "waiting";
+    // Un credited no entregó nada: el número que se ve es lo que quedó
+    // acreditado (e.amount), no lo pagado. Lo devuelto por la v1/v2 sigue
+    // leyendo paidToDeveloper/protocolFee como antes.
+    const amount = e.state === "credited"
+      ? (e.amount ? `${eth(e.amount)} ETH, credited` : "credited")
+      : e.paidToDeveloper ? `${eth(e.paidToDeveloper)} ETH` : "waiting";
     const fee = e.protocolFee ? `${eth(e.protocolFee)} ETH` : "—";
     return `<tr>
       <td><b>#${esc(e.bountyId)}</b></td>
@@ -810,31 +824,61 @@ async function load() {
         abiertos.push({ id, ...b });
       }
       for (const e of events) {
-        if (!esSuya(e.developer, e.time)) continue;
+        // `PaymentCredited` no lleva un campo `developer`: dice a quién se le
+        // acreditó el monto (`to`). Leer `e.developer` ahí devolvía vacío, la
+        // fila se descartaba entera y el bounty aparecía como pagado cuando el
+        // dinero nunca salió del contrato. Para ese evento el destinatario es
+        // `to`.
+        const dev = e.kind === "PaymentCredited" ? e.to : e.developer;
+        if (!esSuya(dev, e.time)) continue;
         if (Number(e.bountyId) < from) continue;
         const funder = funders.get(String(e.bountyId)) ?? "";
         const self = funder === want;
         const uri = (puestos.get(String(e.bountyId)) || {}).uri;
-        const antigua = String(e.developer || "").toLowerCase() !== want;
+        const antigua = String(dev || "").toLowerCase() !== want;
         if (e.kind === "BountySettled") paid.push({ ...e, v, funder, self, uri, antigua, state: self ? "self" : "paid" });
         if (e.kind === "SettlementProposed") pending.push({ ...e, v, funder, self, uri, antigua, state: "pending" });
+        // La v4 no entrego el pago pero sí lo aprobó: el monto quedó acreditado
+        // y espera la retirada. No es un pago (nada salió) ni un pendiente de
+        // ventana (la objeción ya acabó): tiene su propio estado.
+        //
+        // "credited" va por delante de "self": lo que no se entregó es el dato
+        // que importa, y quién puso el dinero lo dice la columna de al lado
+        // (funded by). Un bounty autofinanciado que no se entregó sigue siendo
+        // un pago que no se entregó.
+        if (e.kind === "PaymentCredited") {
+          paid.push({ ...e, developer: dev, v, funder, self, uri, antigua, state: "credited" });
+        }
       }
     } catch {
       // un escrow que no responde no puede inventar un pago: se cuenta como no leído
     }
   }
+  // La v4 emite BountySettled aunque el pago no se entregara (el estado del
+  // bounty cambió a Settled). Un bounty así aparecería dos veces: como paid y
+  // como credited. El credited es la verdad (nada salió), así que gana y la
+  // fila paid se retira.
+  const creditedIds = new Set(paid.filter((e) => e.state === "credited").map((e) => `${e.v}#${e.bountyId}`));
+  const paidReal = paid.filter((e) => e.state === "credited" || !creditedIds.has(`${e.v}#${e.bountyId}`));
   // Un pago ya liquidado deja de estar pendiente.
-  const settledIds = new Set(paid.map((e) => `${e.v}#${e.bountyId}`));
+  const settledIds = new Set(paidReal.map((e) => `${e.v}#${e.bountyId}`));
   const stillPending = pending.filter((e) => !settledIds.has(`${e.v}#${e.bountyId}`));
 
-  paid.sort((a, b) => Number(b.block) - Number(a.block));
+  paidReal.sort((a, b) => Number(b.block) - Number(a.block));
   stillPending.sort((a, b) => Number(b.block) - Number(a.block));
-  renderPayments(claim.wallet, paid, stillPending, abiertos);
+  // Se pinta `paidReal`, no `paid`: un bounty acreditado llegó como dos filas
+  // (BountySettled y PaymentCredited) y la tabla tiene que enseñar una sola.
+  renderPayments(claim.wallet, paidReal, stillPending, abiertos);
 
   // El titular solo cuenta lo que pagó otro. Lo que alguien se paga a sí mismo
   // se muestra, porque está en la cadena, pero no suma a su historial.
-  const earned = paid.filter((e) => !e.self);
-  const selfFunded = paid.length - earned.length;
+  // Lo credited no es ingreso: el dinero nunca salió del contrato.
+  // Los tres cubos son disjuntos y cubren todas las filas: lo que otro pagó,
+  // lo que quedó acreditado sin entregar, y lo que uno se pagó a sí mismo.
+  const earned = paidReal.filter((e) => !e.self && e.state !== "credited");
+  const credited = paidReal.filter((e) => e.state === "credited");
+  const selfFunded = paidReal.filter((e) => e.self && e.state !== "credited").length;
+  const creditedCount = credited.length;
   const total = earned.reduce((n, e) => n + BigInt(e.paidToDeveloper ?? 0n), 0n);
   $("stats").hidden = false;
   $("s-total").textContent = total ? `${eth(total)}` : "0";
@@ -852,6 +896,7 @@ async function load() {
   $("s-count-sub").textContent = [
     stillPending.length ? `${stillPending.length} waiting out a challenge window` : "",
     selfFunded ? `${selfFunded} self-funded, not counted` : "",
+    creditedCount ? `${creditedCount} credited, not withdrawn yet` : "",
   ].filter(Boolean).join(" · ") || "paid by somebody else";
   if (claim.source === "profile") {
     $("s-since-label").textContent = "Wallet comes from";
