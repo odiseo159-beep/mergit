@@ -218,7 +218,7 @@ const EXPLORER = "https://sepolia-explorer.giwa.io";
 const GH = "https://api.github.com";
 const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 
-// Los dos escrows. La v1 guarda la historia de pagos; la v2 suma la ventana de
+// Los escrows v1 a v4. La v1 guarda la historia de pagos; la v2 suma la ventana de
 // objeción. Un perfil honesto tiene que mirar los dos y decir cuál fue cuál.
 // `from` es el primer bounty con un pull request real detrás: en la v1 los dos
 // primeros fueron pruebas del contrato el 31-jul, sin trabajo que pagar, y no
@@ -226,6 +226,8 @@ const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 const ESCROWS = [
   { v: "v1", address: "0xffcf206ce1474263aaa3336fb9c8bc3d632e5879", from: 3 },
   { v: "v2", address: "0x48d506080abdbed11f1acbe40f799301d9612ad5", from: 1 },
+{ v: "v3", address: "0x557ca3bae18c25438768ea2b5f8b7c1e57c4ecb0", from: 1 },
+{ v: "v4", address: "0x9968834566b8be8fb023e7c81e95597d713edf2b", from: 1 },
 ];
 
 const ABI = [
@@ -574,6 +576,7 @@ function tagFor(state) {
   if (state === "paid") return '<span class="tag good"><i></i>Paid</span>';
   if (state === "self") return '<span class="tag"><i></i>Self-funded</span>';
   if (state === "pending") return '<span class="tag wait"><i></i>Pending</span>';
+if (state === "credited") return '<span class="tag wait"><i></i>Credited, waiting to be withdrawn</span>';
   return '<span class="tag bad"><i></i>Unknown</span>';
 }
 
@@ -809,14 +812,23 @@ async function load() {
         if (b.deadline && b.deadline <= ahora) continue;
         abiertos.push({ id, ...b });
       }
-      for (const e of events) {
+      // v4: si la direccion del desarrollador rechaza ETH, el escrow lo deja en
+// "owed" y emite PaymentCredited; BountySettled sale igual en los dos casos.
+// Solo cuenta un PaymentCredited del mismo bounty, a la misma direccion
+// (sin mayusculas) y por exactamente el pago.
+const acreditados = events.filter((c) => c.kind === "PaymentCredited");
+const fueAcreditado = (e) => acreditados.some((c) =>
+String(c.bountyId) === String(e.bountyId)
+&& String(c.to ?? c.developer ?? "").toLowerCase() === String(e.developer ?? "").toLowerCase()
+&& String(c.amount) === String(e.paidToDeveloper));
+for (const e of events) {
         if (!esSuya(e.developer, e.time)) continue;
         if (Number(e.bountyId) < from) continue;
         const funder = funders.get(String(e.bountyId)) ?? "";
         const self = funder === want;
         const uri = (puestos.get(String(e.bountyId)) || {}).uri;
         const antigua = String(e.developer || "").toLowerCase() !== want;
-        if (e.kind === "BountySettled") paid.push({ ...e, v, funder, self, uri, antigua, state: self ? "self" : "paid" });
+        if (e.kind === "BountySettled") paid.push({ ...e, v, funder, self, uri, antigua, state: self ? "self" : fueAcreditado(e) ? "credited" : "paid" });
         if (e.kind === "SettlementProposed") pending.push({ ...e, v, funder, self, uri, antigua, state: "pending" });
       }
     } catch {
@@ -833,8 +845,9 @@ async function load() {
 
   // El titular solo cuenta lo que pagó otro. Lo que alguien se paga a sí mismo
   // se muestra, porque está en la cadena, pero no suma a su historial.
-  const earned = paid.filter((e) => !e.self);
-  const selfFunded = paid.length - earned.length;
+  const earned = paid.filter((e) => !e.self && e.state !== "credited");
+const acreditadosN = paid.filter((e) => e.state === "credited").length;
+const selfFunded = paid.filter((e) => e.self).length;
   const total = earned.reduce((n, e) => n + BigInt(e.paidToDeveloper ?? 0n), 0n);
   $("stats").hidden = false;
   $("s-total").textContent = total ? `${eth(total)}` : "0";
@@ -851,6 +864,7 @@ async function load() {
   $("s-count").textContent = String(earned.length);
   $("s-count-sub").textContent = [
     stillPending.length ? `${stillPending.length} waiting out a challenge window` : "",
+acreditadosN ? `${acreditadosN} credited, not yet withdrawn` : "",
     selfFunded ? `${selfFunded} self-funded, not counted` : "",
   ].filter(Boolean).join(" · ") || "paid by somebody else";
   if (claim.source === "profile") {
@@ -864,7 +878,7 @@ async function load() {
 
   $("src").textContent = reached === ESCROWS.length ? "read from the chain" : "partially read";
   $("paid-note").textContent = reached !== ESCROWS.length
-    ? "One of the two escrows did not answer, so this list may be incomplete. Reload in a moment."
+    ? "One of the escrows did not answer, so this list may be incomplete. Reload in a moment."
     : claim.source === "profile"
       ? "The record follows every address this login has published, not just today's. Change the address in your README and what you were already paid stays here."
       : "Payments made before this login was claimed may have gone to a different address, and would not appear here. The record follows the wallet in the registry, not the person.";
