@@ -46,7 +46,7 @@
     },
     {
       "source": "/p/:login",
-      "destination": "/p?login=:login"
+      "destination": "/api/p?login=:login"
     },
     {
       "source": "/badge/:file",
