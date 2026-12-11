@@ -212,20 +212,27 @@ td.ev{white-space:nowrap;line-height:1.5}
 
 <script type="module">
 import { encodeFunctionData, decodeFunctionResult, keccak256, toHex } from "https://esm.sh/viem@2.21.55";
+import { creditedMap, classifySettlement } from "./media/escrow-state.mjs";
 
 const RPC = "https://sepolia-rpc.giwa.io";
 const EXPLORER = "https://sepolia-explorer.giwa.io";
 const GH = "https://api.github.com";
 const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 
-// Los dos escrows. La v1 guarda la historia de pagos; la v2 suma la ventana de
-// objeción. Un perfil honesto tiene que mirar los dos y decir cuál fue cuál.
+// Los cuatro escrows. La v1 guarda la historia de pagos; la v2 suma la ventana
+// de objeción; la v3 deja mover el plazo; la v4 deja acreditar un pago que no
+// se pudo entregar en vez de atascarlo (ver media/escrow-state.mjs). Un perfil
+// honesto tiene que mirar los cuatro y decir cuál fue cuál.
 // `from` es el primer bounty con un pull request real detrás: en la v1 los dos
 // primeros fueron pruebas del contrato el 31-jul, sin trabajo que pagar, y no
-// cuentan como historial de nadie. Es la misma regla que aplica media/live.js.
+// cuentan como historial de nadie. La v3 y la v4 no tuvieron esa prueba previa
+// al despliegue: su bounty #1 ya es un pago real. Es la misma regla que aplica
+// media/live.js.
 const ESCROWS = [
   { v: "v1", address: "0xffcf206ce1474263aaa3336fb9c8bc3d632e5879", from: 3 },
   { v: "v2", address: "0x48d506080abdbed11f1acbe40f799301d9612ad5", from: 1 },
+  { v: "v3", address: "0x557ca3bae18c25438768ea2b5f8b7c1e57c4ecb0", from: 1 },
+  { v: "v4", address: "0x9968834566b8be8fb023e7c81e95597d713edf2b", from: 1 },
 ];
 
 const ABI = [
@@ -573,6 +580,7 @@ function taskCell(uri) {
 function tagFor(state) {
   if (state === "paid") return '<span class="tag good"><i></i>Paid</span>';
   if (state === "self") return '<span class="tag"><i></i>Self-funded</span>';
+  if (state === "credited") return '<span class="tag wait"><i></i>Credited, waiting to be withdrawn</span>';
   if (state === "pending") return '<span class="tag wait"><i></i>Pending</span>';
   return '<span class="tag bad"><i></i>Unknown</span>';
 }
@@ -798,6 +806,9 @@ async function load() {
         funders.set(String(e.bountyId), (e.funder ?? "").toLowerCase());
         puestos.set(String(e.bountyId), { uri: e.metadataURI, deadline: Number(e.deadline || 0), v });
       }
+      // Solo la v4 emite esto, pero se construye igual para las cuatro: en las
+      // demás sale un mapa vacío y classifySettlement no encuentra nada que cambiar.
+      const credited = creditedMap(events);
       // Un bounty sigue abierto si nadie lo liquidó ni lo devolvió y el plazo no venció.
       const cerrados = new Set();
       for (const e of events) {
@@ -816,7 +827,7 @@ async function load() {
         const self = funder === want;
         const uri = (puestos.get(String(e.bountyId)) || {}).uri;
         const antigua = String(e.developer || "").toLowerCase() !== want;
-        if (e.kind === "BountySettled") paid.push({ ...e, v, funder, self, uri, antigua, state: self ? "self" : "paid" });
+        if (e.kind === "BountySettled") paid.push({ ...e, v, funder, self, uri, antigua, state: classifySettlement(e, { self, credited }) });
         if (e.kind === "SettlementProposed") pending.push({ ...e, v, funder, self, uri, antigua, state: "pending" });
       }
     } catch {
