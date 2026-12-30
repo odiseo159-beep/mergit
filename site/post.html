@@ -281,12 +281,21 @@ const ESCROW = {
 };
 const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 
-// El agente de Mergit firma con una clave que solo está en los secretos de estos
-// repositorios. En cualquier otro, un bounty que lo nombre como verificador no
-// lo puede pagar nadie: solo queda el reembolso al vencer. Si el agente empieza
-// a correr en otro repositorio, se agrega aquí.
+// Dónde puede pagar el agente de Mergit: /repos.json. Es la misma lista que lee
+// el vigilante desde su copia del código, y la que leen quienes integran Mergit
+// (DeSpell, el servidor MCP). En los repositorios conectados paga al mergear;
+// en cualquier otro repositorio público, solo si `anyPublicRepo.enabled` es
+// true, y entonces en la siguiente pasada del vigilante. Si no, un bounty que
+// nombre al agente fuera de la lista no lo puede pagar nadie.
 const AGENT = "0x28Df38871Ef4BeeBd6B0d8Cd6D4c99Bf4FE3852b";
-const CONNECTED = ["odiseo159-beep/mergit-demo", "odiseo159-beep/mergit"];
+let REPOS = null;
+const reposListos = fetch("/repos.json", { cache: "no-store" })
+  .then((r) => { if (!r.ok) throw new Error(`/repos.json answered ${r.status}`); return r.json(); })
+  .then((j) => (REPOS = j));
+reposListos.catch(() => {});
+const connectedList = () => (REPOS?.connected ?? []).map((c) => String(c.repo).toLowerCase());
+const watchOn = () => REPOS?.anyPublicRepo?.enabled === true;
+const watchCap = () => parseEther(String(REPOS?.anyPublicRepo?.maxEthPerBounty ?? "0"));
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const repoSlug = (u) => (String(u || "").match(/github\.com\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)/i)?.[1] ?? "").replace(/\.git$/i, "").toLowerCase();
@@ -294,8 +303,10 @@ const issueKey = (u) => {
   const m = String(u || "").match(/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/issues\/(\d+)(?![0-9])/i);
   return m ? `${m[1]}/${m[2]}#${m[3]}`.toLowerCase() : null;
 };
-const agentMissing = (uri, verifier) =>
-  String(verifier || "").trim().toLowerCase() === AGENT.toLowerCase() && !CONNECTED.includes(repoSlug(uri));
+const namesAgent = (verifier) => String(verifier || "").trim().toLowerCase() === AGENT.toLowerCase();
+const isConnected = (uri) => connectedList().includes(repoSlug(uri));
+const agentMissing = (uri, verifier) => namesAgent(verifier) && !isConnected(uri) && !watchOn();
+const viaWatcher = (uri, verifier) => namesAgent(verifier) && !isConnected(uri) && watchOn();
 
 /**
  * Los bounties vivos del escrow instantáneo, por issue: lo que ya está
@@ -303,6 +314,19 @@ const agentMissing = (uri, verifier) =>
  * issue deja al agente sin saber cuál pagar, y entonces no paga ninguno.
  */
 let vivos = null;
+
+/**
+ * Lo que esta misma pestaña acaba de financiar, por issue. El explorador tarda
+ * unos segundos en indexar un bounty nuevo: sin esto, un segundo clic justo
+ * después del primero no veía el anterior y bloqueaba dinero dos veces (los
+ * bounties #44 y #45, 26-nov, 15 segundos de diferencia).
+ */
+const recien = new Map();
+try { for (const [k, v] of JSON.parse(sessionStorage.getItem("mergit-recien") || "[]")) recien.set(k, v); } catch {}
+const recordar = (k, id) => {
+  recien.set(k, id);
+  try { sessionStorage.setItem("mergit-recien", JSON.stringify([...recien])); } catch {}
+};
 
 /** Todas las páginas del explorador, o un error: una lista a medias no sirve. */
 async function logsOf(address) {
@@ -337,7 +361,8 @@ async function loadFunding() {
   for (const e of ev) {
     if (e.kind !== "BountyPosted" || cerrados.has(String(e.bountyId))) continue;
     if (Number(e.deadline) <= ahora) continue;
-    if (String(e.verifier).toLowerCase() !== AGENT.toLowerCase()) continue;
+    // Cuenta con cualquier verificador: dos bounties vivos sobre un issue
+    // confunden a cualquier agente, no solo al de Mergit.
     const k = issueKey(e.metadataURI);
     if (!k) continue;
     const prev = mapa.get(k) ?? { amount: 0n, ids: [] };
@@ -516,14 +541,36 @@ $("form").addEventListener("submit", async (e) => {
     return;
   }
   // Las dos formas de bloquear dinero que nadie va a cobrar, dichas antes de firmar.
+  await reposListos.catch(() => {});
+  if (!REPOS) {
+    say("Could not read <code>/repos.json</code>, the list of repositories where Mergit's agent pays, so this page cannot tell whether this bounty can be paid. Reload in a minute.", "line err");
+    return;
+  }
   if (agentMissing(uri, $("verifier").value)
     && !confirm(`Mergit's agent does not run in ${repoSlug(uri)}, so nobody can sign this payment.\n\nThe only way to get the money back will be a refund after the deadline.\n\nLock it anyway?`)) {
     return;
   }
-  const yaFinanciado = vivos?.get(issueKey(uri));
-  if (yaFinanciado && !confirm(`This issue already has a live bounty (#${yaFinanciado.ids.join(", #")}).\n\nWith two bounties on the same issue the agent cannot tell which one to pay, and pays neither.\n\nLock another one anyway?`)) {
+  // Un bounty vivo por issue, sin excepciones. Se vuelve a leer la cadena justo
+  // antes de firmar, y se suma lo que esta pestaña acaba de financiar.
+  $("submit").disabled = true;
+  try {
+    vivos = await loadFunding();
+  } catch (err) {
+    if (!vivos) {
+      say(`Could not read the bounties already on chain (${esc(err.message)}), so this page cannot rule out funding the same issue twice. Try again in a minute.`, "line err");
+      $("submit").disabled = false;
+      return;
+    }
+  }
+  const clave = issueKey(uri);
+  const ids = [...(vivos?.get(clave)?.ids ?? [])];
+  if (clave && recien.has(clave) && !ids.includes(String(recien.get(clave)))) ids.push(String(recien.get(clave)));
+  if (clave && ids.length) {
+    say(`This issue already has a live bounty (#${ids.join(", #")}). One bounty per issue: a second one only locks more money. Pick another issue, or fund this one again after that bounty is paid or refunded.`, "line err");
+    $("submit").disabled = false;
     return;
   }
+  $("submit").disabled = false;
   const version = $("escrow").value;
   const address = ESCROW[version];
   const abi = version === "v2" ? ABI_V2 : ABI_V1;
@@ -536,6 +583,8 @@ $("form").addEventListener("submit", async (e) => {
     deadline = BigInt(Math.floor(Date.now() / 1000) + Math.round(days * 86400));
     windowSeconds = version === "v2" ? Math.round(Number($("window").value || 0) * 3600) : 0;
     if (windowSeconds > 7 * 86400) throw new Error("the challenge window cannot be longer than 7 days");
+    if (viaWatcher(uri, $("verifier").value) && value > watchCap())
+      throw new Error(`outside the connected repositories, Mergit's watcher pays at most ${formatEther(watchCap())} ETH per bounty. Lower the reward, or connect the repository.`);
   } catch (err) {
     say(`${err.message}`, "line err");
     return;
@@ -545,6 +594,7 @@ $("form").addEventListener("submit", async (e) => {
     ? [$("verifier").value.trim(), deadline, windowSeconds, uri]
     : [$("verifier").value.trim(), deadline, uri];
 
+  let exito = false;
   log.innerHTML = "";
   say(`Locking <b>${$("amount").value} ETH</b> in the ${version === "v2" ? "escrow with a challenge window" : "instant escrow"}…`);
   $("submit").disabled = true;
@@ -588,6 +638,10 @@ $("form").addEventListener("submit", async (e) => {
 
     waiting.innerHTML = `Mined in block ${Number(receipt.blockNumber)}. <a href="${EXPLORER}/tx/${txHash}">See the transaction</a>`;
     if (id !== null) {
+      const k = issueKey(uri);
+      if (k) recordar(k, String(id));
+      exito = true;
+      $("submit").innerHTML = `<span class="sn">✓</span> Bounty #${id} locked`;
       say(`Bounty <b>#${id}</b> is open with <b>${formatEther(amount)} ETH</b> locked.`, "line ok");
       const box = document.createElement("div");
       box.className = "paste";
@@ -612,7 +666,9 @@ $("form").addEventListener("submit", async (e) => {
   } catch (err) {
     say(`${err.shortMessage ?? err.message}`, "line err");
   } finally {
-    $("submit").disabled = false;
+    // Tras un éxito el botón no vuelve: otro clic sería otro bounty sobre el
+    // mismo issue. Se reactiva al cambiar de issue.
+    if (!exito) $("submit").disabled = false;
   }
 });
 /* ── ¿Puede Mergit pagar en este repositorio? ───────────────────────────
@@ -649,12 +705,26 @@ $("form").addEventListener("submit", async (e) => {
     if (mio !== corriendo) return;
 
     // Lo que preflight.js no sabe: quién firma. Con el agente de Mergit como
-    // verificador, solo pagan los repositorios donde corre con su clave.
+    // verificador, pagan los repositorios de /repos.json y, si está encendido,
+    // el vigilante en cualquier repositorio público con CI.
+    await reposListos.catch(() => {});
+    if (mio !== corriendo) return;
     const ver = $("verifier").value.trim().toLowerCase();
-    if (r.repo && ver === AGENT.toLowerCase()) {
-      if (CONNECTED.includes(`${r.repo.owner}/${r.repo.repo}`.toLowerCase())) {
+    if (r.repo && ver === AGENT.toLowerCase() && !REPOS) {
+      r.blockers.unshift("Could not read /repos.json, the list of repositories where Mergit's agent pays. Reload in a minute.");
+    } else if (r.repo && ver === AGENT.toLowerCase()) {
+      if (connectedList().includes(`${r.repo.owner}/${r.repo.repo}`.toLowerCase())) {
         r.facts.unshift("Mergit's agent runs in this repository with its signing key.");
         r.unknowns = r.unknowns.filter((u) => !u.includes("MERGIT_AGENT_KEY"));
+      } else if (watchOn()) {
+        r.facts.unshift(`Mergit's watcher pays here: on its next run after the merge (every ${REPOS.anyPublicRepo.every}), with no receipt on the pull request. At most ${REPOS.anyPublicRepo.maxEthPerBounty} ETH per bounty, and only a pull request merged after you fund it.`);
+        r.unknowns = r.unknowns.filter((u) => !u.includes("MERGIT_AGENT_KEY"));
+        // El vigilante no necesita el workflow de Mergit en el repositorio, solo CI.
+        r.blockers = r.blockers
+          .filter((x) => !x.startsWith("No workflow runs Mergit") && !x.startsWith("Missing permissions in"))
+          .map((x) => x.startsWith("No workflows in .github/workflows")
+            ? "No workflows in .github/workflows, so nothing runs the tests. The watcher only pays a pull request with green CI: no CI is not CI passing."
+            : x);
       } else {
         r.blockers.unshift("Mergit's agent does not run in this repository yet, so nobody can sign the payment. Pick an issue from the list below, or connect the repository with your own verifier key and put that key's address in Verifier.");
       }
@@ -664,7 +734,7 @@ $("form").addEventListener("submit", async (e) => {
       const quien = fin.ids.length > 1
         ? `bounties #${fin.ids.slice().sort((a, b) => a - b).join(" and #")} hold`
         : `bounty #${fin.ids[0]} holds`;
-      r.blockers.unshift(`This issue is already funded: ${quien} ${formatEther(fin.amount)} ETH. Another bounty on the same issue stops the payment, because the agent cannot tell which one to pay. Pick an issue that needs funding.`);
+      r.blockers.unshift(`This issue is already funded: ${quien} ${formatEther(fin.amount)} ETH. One bounty per issue: this page will not lock a second one. Pick an issue that needs funding.`);
     }
 
     const filas = [
@@ -695,6 +765,10 @@ $("form").addEventListener("submit", async (e) => {
   let temporizador;
   $("uri").addEventListener("input", (e) => {
     const v = e.target.value.trim();
+    if ($("submit").textContent.includes("locked")) {
+      $("submit").innerHTML = `<span class="sn">2</span> Lock the bounty`;
+      $("submit").disabled = false;
+    }
     clearTimeout(temporizador);
     if (!/^https?:\/\/(www\.)?github\.com\/[^/]+\/[^/]+/i.test(v)) { caja.hidden = true; ultimo = ""; return; }
     temporizador = setTimeout(() => {
@@ -737,7 +811,7 @@ async function cargarAbiertos() {
   let issues, mapa;
   try {
     [issues, mapa] = await Promise.all([
-      Promise.all(CONNECTED.map(issuesOf)).then((x) => x.flat()),
+      reposListos.then((j) => Promise.all(j.connected.map((c) => issuesOf(c.repo)))).then((x) => x.flat()),
       loadFunding(),
     ]);
   } catch (e) {

@@ -1,6 +1,6 @@
 {
   "name": "mergit-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "MCP server for Mergit: lets Claude, Codex or any MCP client read GitHub bounties on GIWA and prepare signing links. Never holds a key.",
   "type": "module",
   "bin": {

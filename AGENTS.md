@@ -151,7 +151,17 @@ appears, or its deadline passes. Skip any whose link is not a `github.com/<owner
 funding is open, and nobody can close a bare repository link with a pull request.
 
 The issues behind them carry the label `bounty`. A label is not money, so check the chain before you
-promise your user anything. To see the issues on the two repositories the agent watches today:
+promise your user anything.
+
+**Where the agent can pay** is published at `https://www.mergit.xyz/repos.json` (CORS open, JSON):
+the agent's address, the escrow it settles on, the `connected` repositories (paid seconds after the
+merge, with a receipt on the pull request) and `anyPublicRepo`: when its `enabled` is true, Mergit's
+watcher also pays in any public repository with CI, on its next run after the merge, under the
+`rules` and the `maxEthPerBounty` listed there. If a repository is in neither, do not offer to lock a
+bounty with Mergit's agent as the verifier: nobody can sign the payment, and the only way back is a
+refund after the deadline. `/post` and the MCP server read the same file.
+
+To see the issues on the connected repositories:
 
 ```
 GET https://api.github.com/search/issues?q=repo:odiseo159-beep/mergit+repo:odiseo159-beep/mergit-demo+label:bounty+state:open

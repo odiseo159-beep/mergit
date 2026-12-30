@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "about": "Where Mergit's agent can pay, and with which verifier. Read this before you lock a bounty with Mergit's agent as the verifier. Testnet only (GIWA Sepolia).",
+  "updated": "2026-12-29",
+  "chainId": 91342,
+  "agent": "0x28Df38871Ef4BeeBd6B0d8Cd6D4c99Bf4FE3852b",
+  "escrow": {
+    "version": "v1",
+    "address": "0xffcf206ce1474263aaa3336fb9c8bc3d632e5879",
+    "note": "The agent settles on this escrow only. A bounty on another escrow, or with a challenge window, is not paid by the agent."
+  },
+  "connected": [
+    { "repo": "odiseo159-beep/mergit", "verifier": "0x28Df38871Ef4BeeBd6B0d8Cd6D4c99Bf4FE3852b", "pays": "on merge, in seconds, with a receipt on the pull request" },
+    { "repo": "odiseo159-beep/mergit-demo", "verifier": "0x28Df38871Ef4BeeBd6B0d8Cd6D4c99Bf4FE3852b", "pays": "on merge, in seconds, with a receipt on the pull request" }
+  ],
+  "anyPublicRepo": {
+    "enabled": false,
+    "verifier": "0x28Df38871Ef4BeeBd6B0d8Cd6D4c99Bf4FE3852b",
+    "maxEthPerBounty": "0.01",
+    "every": "30 minutes",
+    "pays": "on the watcher's next run after the merge, with no receipt on the pull request; the payment shows on the chain and at https://www.mergit.xyz/p/<login>",
+    "rules": [
+      "The repository is public and reports CI. No CI is not a passing CI.",
+      "The bounty points at one issue: https://github.com/<owner>/<repo>/issues/<n>.",
+      "Exactly one live bounty on that issue, and exactly one merged pull request in that repository that says it closes it.",
+      "The pull request was merged after the bounty was posted.",
+      "The author has a wallet: the on-chain registry (https://www.mergit.xyz/register) or a line in their profile README.",
+      "The author's wallet is not the wallet that funded the bounty.",
+      "The bounty is at most maxEthPerBounty. Above that, a person looks at it."
+    ]
+  }
+}

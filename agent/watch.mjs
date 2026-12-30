@@ -23,36 +23,37 @@
 // - **No le paga a quien financió.** Si la wallet del autor es la del
 //   financiador, no hay pago: es la regla de Season 0 y el abuso más obvio
 //   cuando cualquiera puede financiar su propio repositorio.
-// - **No paga sin tope.** Un monto por bounty (`MERGIT_WATCH_MAX`, 0,01 ETH por
-//   defecto) y un número de pagos por corrida. Lo que pase el tope lo mira una persona.
+// - **No paga sin tope.** Un monto por bounty (`maxEthPerBounty` de
+//   site/repos.json, o `MERGIT_WATCH_MAX` si se quiere más bajo) y un número de
+//   pagos por corrida. Lo que pase el tope lo mira una persona.
+// - **No paga trabajo viejo.** El pull request tiene que haberse mergeado
+//   después de que se publicó el bounty. Si no, cualquiera podría financiar un
+//   issue ya cerrado, o editar la descripción de un PR antiguo para que diga
+//   "Closes #N", y cobrar algo que ya estaba hecho.
+// - **No le cree a la descripción.** Además de decir "Closes #N", el pull request
+//   tiene que ser el que **cerró** el issue al mergearse, según GitHub
+//   (`ClosedEvent.closer`). La descripción se puede editar después del merge; el
+//   cierre no. Un issue cerrado a mano no se paga solo: lo mira una persona.
 // - **No comenta en el PR.** El token de Actions de este repositorio no puede
 //   escribir en repositorios ajenos. El registro queda en el resumen de la
 //   corrida y, en la cadena, en el expediente del developer (/p/<login>).
 import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { formatEther, parseEther } from "viem";
-import { listBounties, isLive, closedIssues } from "./bounties.mjs";
+import { listBounties, isLive } from "./bounties.mjs";
 import { resolveWallet } from "./registry.mjs";
 import { settleBounty } from "./settle.mjs";
 import { escrowAddress, fail, args } from "./chain.mjs";
+import { AGENT, CONNECTED, ANY_REPO } from "./repos.mjs";
+import { issueOf, closingMerged, mergedAfterPosting, closerNumbers, closersOf, postedAtOf } from "./watch-rules.mjs";
 
-/** El verificador que firma: la dirección del agente de Mergit. */
-export const AGENT = "0x28df38871ef4beebd6b0d8cd6d4c99bf4fe3852b";
-/** Donde ya corre `on-event.mjs`. El vigilante no entra aquí. */
-export const CONNECTED = ["odiseo159-beep/mergit", "odiseo159-beep/mergit-demo"];
+// El verificador que firma y los repositorios donde ya corre `on-event.mjs`
+// (el vigilante no entra ahí) salen de site/repos.json, la misma lista que lee el sitio.
+export { AGENT, CONNECTED };
+// Las reglas puras viven en watch-rules.mjs, que el servidor MCP también importa.
+export { issueOf, closingMerged, mergedAfterPosting, closerNumbers, closersOf, postedAtOf };
 
 const API = "https://api.github.com";
-
-/**
- * El issue al que apunta un bounty, o null. Solo un issue: un repositorio
- * suelto obligaría a adivinar qué pull request lo cobra.
- */
-export function issueOf(uri) {
-  const m = String(uri || "").trim()
-    .match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/issues\/(\d+)\/?(?:[?#].*)?$/i);
-  if (!m) return null;
-  return { owner: m[1], repo: m[2], number: Number(m[3]), key: `${m[1]}/${m[2]}#${m[3]}`.toLowerCase() };
-}
 
 /**
  * De todos los bounties del escrow, los que le tocan al vigilante, y los que se
@@ -88,14 +89,6 @@ export function candidates(bounties, { verifier = AGENT, connected = CONNECTED, 
     ready.push({ bounty: b, issue });
   }
   return { ready, skipped };
-}
-
-/** Entre los pull requests que mencionan el issue, los mergeados en ese repositorio que dicen cerrarlo. */
-export function closingMerged(prs, issue) {
-  const repo = `${issue.owner}/${issue.repo}`.toLowerCase();
-  return prs.filter((p) => p?.merged_at
-    && String(p.base?.repo?.full_name || "").toLowerCase() === repo
-    && closedIssues(p.body).includes(issue.number));
 }
 
 // ─────────────────────────────── GitHub ────────────────────────────────
@@ -145,7 +138,7 @@ export async function prsMentioning(gh, issue) {
  * Una pasada completa. Devuelve las líneas del informe. Si la cadena no se
  * puede leer, lanza: una lista a medias no se distingue de "no hay nada".
  */
-export async function run({ send = false, maxWei = parseEther("0.01"), maxPerRun = 5, token = process.env.GITHUB_TOKEN } = {}) {
+export async function run({ send = false, maxWei = parseEther(ANY_REPO.maxEthPerBounty), maxPerRun = 5, token = process.env.GITHUB_TOKEN } = {}) {
   const lines = [];
   const say = (l) => { console.log(l); lines.push(l); };
   const gh = ghClient(token);
@@ -162,8 +155,20 @@ export async function run({ send = false, maxWei = parseEther("0.01"), maxPerRun
     try {
       const repo = await gh(`/repos/${issue.owner}/${issue.repo}`);
       if (!repo || repo.private) { say(`${tag}: the repository is missing or private. Skipped.`); continue; }
-      const merged = closingMerged(await prsMentioning(gh, issue), issue);
-      if (merged.length === 0) { say(`${tag}: no merged pull request closes it yet.`); continue; }
+      const cierran = closingMerged(await prsMentioning(gh, issue), issue);
+      if (cierran.length === 0) { say(`${tag}: no merged pull request closes it yet.`); continue; }
+      const postedAt = await postedAtOf(b);
+      const despues = cierran.filter((p) => mergedAfterPosting(p, postedAt));
+      if (despues.length === 0) {
+        say(`${tag}: PR #${cierran.map((p) => p.number).join(", #")} was merged before the bounty was posted, so it does not claim it. Not paid.`);
+        continue;
+      }
+      const cerro = await closersOf(issue, token);
+      const merged = despues.filter((p) => cerro.includes(p.number));
+      if (merged.length === 0) {
+        say(`${tag}: PR #${despues.map((p) => p.number).join(", #")} says it closes the issue, but GitHub did not close the issue with it. Not paid: a person has to look.`);
+        continue;
+      }
       if (merged.length > 1) {
         say(`${tag}: ${merged.length} merged pull requests say they close it (#${merged.map((p) => p.number).join(", #")}), so there is nothing to choose. Not paid.`);
         continue;
@@ -205,7 +210,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // también sabe leerla de WALLETS.secret.json, y un ensayo en la laptop no
   // debe convertirse en pago por olvidar un flag.
   if (send && !process.env.MERGIT_AGENT_KEY) fail("--send exige MERGIT_AGENT_KEY en el entorno");
-  const maxWei = parseEther(process.env.MERGIT_WATCH_MAX || "0.01");
+  // MERGIT_WATCH_MAX solo puede bajar el tope publicado, nunca subirlo.
+  const publicado = parseEther(ANY_REPO.maxEthPerBounty);
+  const pedido = process.env.MERGIT_WATCH_MAX ? parseEther(process.env.MERGIT_WATCH_MAX) : publicado;
+  const maxWei = pedido < publicado ? pedido : publicado;
 
   let lines;
   try {
