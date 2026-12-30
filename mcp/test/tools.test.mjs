@@ -125,3 +125,22 @@ test("la lista deja fuera lo que no es un issue, lo vencido y lo pagado, y marca
   assert.equal(r.open.find((x) => x.bounty === 7).paid_automatically_on_merge, false);
   assert.equal(r.total_reward_eth, "0.0015");
 });
+
+// ── 29-dic: dónde paga el agente sale de /repos.json ──
+import { readFileSync as leer } from "node:fs";
+import { REPOS_DE_RESPALDO, reposDelSitio, comoPaga } from "../tools.mjs";
+
+test("repos: la copia de respaldo no se aparta de site/repos.json y deja el vigilante apagado", () => {
+  const sitio = JSON.parse(leer(new URL("../../site/repos.json", import.meta.url), "utf8"));
+  assert.deepEqual(REPOS_DE_RESPALDO.connected.map((c) => c.repo).sort(), sitio.connected.map((c) => c.repo).sort());
+  assert.equal(REPOS_DE_RESPALDO.anyPublicRepo.enabled, false);
+});
+
+test("repos: si el sitio no responde, se usa el respaldo; si responde, su lista", async () => {
+  const caido = await reposDelSitio({ fetcher: async () => { throw new Error("offline"); } });
+  assert.match(caido.source, /fallback/);
+  assert.equal(comoPaga(caido, "ana", "app"), null);
+  assert.equal(comoPaga(caido, "odiseo159-beep", "Mergit-Demo"), "connected");
+  const encendido = await reposDelSitio({ fetcher: async () => ({ ok: true, json: async () => ({ connected: [], anyPublicRepo: { enabled: true } }) }) });
+  assert.equal(comoPaga(encendido, "ana", "app"), "watcher");
+});

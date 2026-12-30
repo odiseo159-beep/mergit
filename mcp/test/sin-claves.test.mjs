@@ -26,6 +26,13 @@ test("tools.mjs no importa nada del agente que firme", () => {
   const texto = readFileSync(new URL("tools.mjs", dir), "utf8");
   const desde = [...texto.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
   for (const m of desde.filter((x) => x.startsWith("../agent/"))) {
-    assert.match(m, /^\.\.\/agent\/(bounties|verify|registry|chain)\.mjs$/, `tools.mjs importa ${m}`);
+    assert.match(m, /^\.\.\/agent\/(bounties|verify|registry|chain|watch-rules)\.mjs$/, `tools.mjs importa ${m}`);
   }
+});
+
+test("watch-rules.mjs, que importa el MCP, tampoco trae nada que firme", () => {
+  const texto = readFileSync(new URL("../agent/watch-rules.mjs", dir), "utf8");
+  const desde = [...texto.matchAll(/from\s+"([^"]+)"/g)].map((m) => m[1]);
+  for (const m of desde) assert.match(m, /^\.\/(bounties|chain)\.mjs$/, `watch-rules.mjs importa ${m}`);
+  assert.doesNotMatch(texto, /privateKeyToAccount|walletClient|MERGIT_AGENT_KEY|sendTransaction|writeContract/);
 });

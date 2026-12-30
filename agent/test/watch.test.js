@@ -66,3 +66,58 @@ test("closingMerged: solo mergeados, en el mismo repo, que dicen cerrar ese issu
   ];
   assert.deepEqual(closingMerged(prs, issue).map((p) => p.number), [10]);
 });
+
+// ── 29-dic: site/repos.json es la única lista, y el trabajo viejo no cobra ──
+
+import { readFileSync } from "node:fs";
+import { mergedAfterPosting, CONNECTED as CONECTADOS } from "../watch.mjs";
+import { REPOS } from "../repos.mjs";
+
+test("repos.json: el agente, los conectados y el escrow coinciden con lo que firma el agente", () => {
+  const dep = JSON.parse(readFileSync(new URL("../../contracts/deployment.json", import.meta.url), "utf8"));
+  assert.equal(REPOS.escrow.address.toLowerCase(), dep.address.toLowerCase(), "repos.json anuncia otro escrow que el que liquida el agente");
+  assert.equal(AGENT, "0x28df38871ef4beebd6b0d8cd6d4c99bf4fe3852b");
+  assert.deepEqual(CONECTADOS, ["odiseo159-beep/mergit", "odiseo159-beep/mergit-demo"]);
+  for (const c of REPOS.connected) assert.equal(c.verifier.toLowerCase(), AGENT);
+  assert.equal(REPOS.anyPublicRepo.verifier.toLowerCase(), AGENT);
+  assert.equal(typeof REPOS.anyPublicRepo.enabled, "boolean");
+  assert.ok(Number(REPOS.anyPublicRepo.maxEthPerBounty) > 0 && Number(REPOS.anyPublicRepo.maxEthPerBounty) <= 0.01);
+});
+
+test("repos.json: el sitio no lleva otra lista escrita a mano", () => {
+  const post = readFileSync(new URL("../../site/post.html", import.meta.url), "utf8");
+  assert.ok(!/const CONNECTED = \[/.test(post), "post.html vuelve a tener la lista de repos a mano: tiene que leer /repos.json");
+});
+
+test("mergedAfterPosting: solo cobra un merge posterior al bounty", () => {
+  const publicado = Date.parse("2026-12-20T10:00:00Z") / 1000;
+  assert.equal(mergedAfterPosting({ merged_at: "2026-12-20T10:00:01Z" }, publicado), true);
+  assert.equal(mergedAfterPosting({ merged_at: "2026-12-20T09:59:59Z" }, publicado), false);
+  assert.equal(mergedAfterPosting({ merged_at: "2026-12-20T10:00:00Z" }, publicado), false);
+  assert.equal(mergedAfterPosting({ merged_at: null }, publicado), false);
+  assert.throws(() => mergedAfterPosting({ merged_at: "2026-12-21T00:00:00Z" }, undefined), /unknown/);
+  assert.throws(() => mergedAfterPosting({ merged_at: "2026-12-21T00:00:00Z" }, 0), /unknown/);
+});
+
+import { postedAtOf } from "../watch.mjs";
+test("postedAtOf: la hora del explorador, si no la del bloque, y si no hay nada no decide", async () => {
+  const cadena = { getBlock: async ({ blockNumber }) => ({ timestamp: 1000n + blockNumber }), getTransactionReceipt: async () => ({ blockNumber: 7n }) };
+  assert.equal(await postedAtOf({ id: "1", postedAt: 1766000000 }, cadena), 1766000000);
+  assert.equal(await postedAtOf({ id: "1", postedAt: null, block: 5 }, cadena), 1005);
+  assert.equal(await postedAtOf({ id: "1", postedAt: null, block: null, tx: "0xabc" }, cadena), 1007);
+  await assert.rejects(postedAtOf({ id: "1", postedAt: null, block: null, tx: null }, cadena), /to date it/);
+});
+
+import { closerNumbers, closersOf } from "../watch.mjs";
+test("closerNumbers: solo cuenta los cierres hechos por un pull request", () => {
+  const data = { repository: { issue: { timelineItems: { nodes: [
+    { closer: null }, { closer: { __typename: "Commit" } }, { closer: { __typename: "PullRequest", number: 14 } }, {},
+  ] } } } };
+  assert.deepEqual(closerNumbers(data), [14]);
+  assert.deepEqual(closerNumbers(null), []);
+});
+
+test("closersOf: contra GitHub, el issue 4 de mergit-demo lo cerró el PR #5", { skip: !process.env.GITHUB_TOKEN && "sin GITHUB_TOKEN" }, async () => {
+  assert.deepEqual(await closersOf({ owner: "odiseo159-beep", repo: "mergit-demo", number: 4 }, process.env.GITHUB_TOKEN), [5]);
+  await assert.rejects(closersOf({ owner: "a", repo: "b", number: 1 }, ""), /GITHUB_TOKEN/);
+});

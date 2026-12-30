@@ -18,6 +18,7 @@ import {
 } from "../agent/bounties.mjs";
 import { verifyPullRequest, PAYABLE_CONTEXT, PREFLIGHT_CHECK } from "../agent/verify.mjs";
 import { resolveWallet } from "../agent/registry.mjs";
+import { issueOf, mergedAfterPosting, closersOf, postedAtOf } from "../agent/watch-rules.mjs";
 import { publicClient, ABI, ABI_V2, STATUS, STATUS_V2, parseTarget } from "../agent/chain.mjs";
 
 export const SITE = "https://www.mergit.xyz";
@@ -43,6 +44,35 @@ export const REGISTRY = "0x79d44543d20c7c6653f6626687d67d2cd7f2af9c";
 process.env.MERGIT_REGISTRY ||= REGISTRY;
 /** El escrow donde paga el agente si el repositorio no dice otro. */
 const ESCROW_DEL_AGENTE = "v1";
+
+/**
+ * Dónde paga el agente: `/repos.json` del sitio, la misma lista que lee el
+ * vigilante. Se lee en cada consulta, así que encender el vigilante o conectar
+ * un repositorio no obliga a publicar otra versión del paquete. Si el sitio no
+ * responde, lo prudente: los dos repositorios de siempre y el vigilante apagado
+ * (un test comprueba que esta copia no se aparta de site/repos.json).
+ */
+export const REPOS_DE_RESPALDO = {
+  connected: [{ repo: "odiseo159-beep/mergit" }, { repo: "odiseo159-beep/mergit-demo" }],
+  anyPublicRepo: { enabled: false },
+};
+export async function reposDelSitio({ fetcher = fetch } = {}) {
+  try {
+    const r = await fetcher(`${SITE}/repos.json`, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error(String(r.status));
+    const j = await r.json();
+    if (!Array.isArray(j?.connected)) throw new Error("no connected list");
+    return { ...j, source: `${SITE}/repos.json` };
+  } catch {
+    return { ...REPOS_DE_RESPALDO, source: "built-in fallback (the site did not answer)" };
+  }
+}
+/** ¿Cómo pagaría el agente en este repositorio? "connected", "watcher" o null. */
+export function comoPaga(repos, owner, repo) {
+  const slug = `${owner}/${repo}`.toLowerCase();
+  if (repos.connected.some((c) => String(c.repo).toLowerCase() === slug)) return "connected";
+  return repos.anyPublicRepo?.enabled === true ? "watcher" : null;
+}
 
 // ─────────────────────────────── Ayudas ───────────────────────────────
 
@@ -340,15 +370,43 @@ export async function checkPullRequest({ pull_request }) {
   out.ci = await ciAhora(owner, repo, pr.head.sha).catch((e) => ({ state: "unknown", detail: e.message }));
   if (["none", "failing", "awaiting_approval"].includes(out.ci.state)) out.blockers.push(`CI: ${out.ci.detail}.`);
 
-  // 4 · el workflow que despierta al agente.
-  const wf = await tieneWorkflow(owner, repo).catch(() => null);
-  if (wf === false) out.blockers.push(`${owner}/${repo} has no Mergit workflow, so a merge wakes nothing. See ${SITE}/start.`);
+  // 4 · quién despierta al agente: su workflow en el repositorio, o el vigilante.
+  const repos = await reposDelSitio();
+  const via = comoPaga(repos, owner, repo);
+  if (via === "watcher") {
+    const tope = repos.anyPublicRepo.maxEthPerBounty;
+    out.notes.push(`Paid by Mergit's watcher on its next run after the merge (every ${repos.anyPublicRepo.every}), with no receipt on the pull request. At most ${tope} ETH per bounty, and only a pull request merged after the bounty was posted.`);
+    if (out.bounty && wei(out.bounty.reward_eth) > wei(tope)) out.blockers.push(`Bounty #${out.bounty.id} holds ${out.bounty.reward_eth} ETH, over the watcher's ${tope} ETH cap for unattended payment. A person has to settle it.`);
+    // Las reglas del vigilante (agent/watch-rules.mjs), para no decir "paga" donde no paga.
+    if (elegido) {
+      const issue = issueOf(elegido.uri);
+      if (!issue) out.blockers.push(`Bounty #${elegido.id} points at ${elegido.uri}, not at one issue. The watcher only pays a bounty on an issue.`);
+      else if (!cierra.includes(issue.number)) out.blockers.push(`The watcher finds the pull request through "Closes #${issue.number}". Put that line in the description, and keep it there until the merge.`);
+      if (out.wallet?.source === "file") out.blockers.push("The wallet comes from mergit.json, which the repository's maintainer controls. The watcher pays only a wallet from the on-chain registry or the author's profile README. Fix it with mergit_payout_setup.");
+      if (out.wallet && out.wallet.address === elegido.funder) out.blockers.push("The author's wallet is the wallet that funded the bounty. The watcher does not pay it.");
+      if (pr.merged && issue) {
+        try {
+          if (!mergedAfterPosting(pr, await postedAtOf(elegido))) out.blockers.push("Merged before the bounty was posted, so this pull request does not claim it.");
+          else if (!(await closersOf(issue, process.env.GITHUB_TOKEN)).includes(pr.number)) out.blockers.push("GitHub did not close the issue with this pull request, so the watcher will not pay it. A person has to look.");
+        } catch (e) {
+          out.notes.push(`Could not check when the bounty was posted or which pull request closed the issue: ${e.message}.`);
+        }
+      } else if (issue) {
+        out.notes.push("Only a merge after the bounty was posted counts, and GitHub has to close the issue with this pull request when it merges.");
+      }
+    }
+  } else {
+    const wf = await tieneWorkflow(owner, repo).catch(() => null);
+    if (wf === false) out.blockers.push(`${owner}/${repo} has no Mergit workflow, so a merge wakes nothing. See ${SITE}/start.`);
+  }
 
   if (pr.merged) {
     out.verdict = out.blockers.length ? "merged_not_paid" : "merged_payment_due";
     out.summary = out.blockers.length
       ? "Merged, and nothing will pay it as things stand."
-      : "Merged with everything in place. If no receipt was commented, a maintainer can re-run the Mergit workflow by hand.";
+      : via === "watcher"
+        ? "Merged with everything in place. Mergit's watcher pays it on its next run; there is no receipt on the pull request."
+        : "Merged with everything in place. If no receipt was commented, a maintainer can re-run the Mergit workflow by hand.";
   } else if (pr.state === "closed") {
     out.verdict = "closed_without_merge";
     out.summary = "Closed without merging. Nothing is paid for work that is not merged.";
@@ -357,7 +415,7 @@ export async function checkPullRequest({ pull_request }) {
     out.summary = "Merging this now would NOT pay. Fix the blockers first.";
   } else {
     out.verdict = out.ci.state === "green" ? "would_pay" : "would_pay_once_ci_is_green";
-    out.summary = `Merging pays bounty #${out.bounty.id}: ${out.bounty.reward_eth} ETH minus the 1.5% fee to ${out.wallet.address}, a few seconds after the merge.`;
+    out.summary = `Merging pays bounty #${out.bounty.id}: ${out.bounty.reward_eth} ETH minus the 1.5% fee to ${out.wallet.address}, ${via === "watcher" ? "on the watcher's next run after the merge" : "a few seconds after the merge"}.`;
   }
   return out;
 }
@@ -430,9 +488,17 @@ export async function fundLink({ issue_url, amount_eth = "0.0005" }) {
     ya = null;
   }
 
+  const repos = await reposDelSitio();
+  const via = comoPaga(repos, issue.owner, issue.repo);
   const out = {
     link,
     issue: uri,
+    who_pays: via === "connected"
+      ? "Mergit's agent, seconds after the merge, with a receipt on the pull request."
+      : via === "watcher"
+        ? `Mergit's watcher, on its next run after the merge (every ${repos.anyPublicRepo.every}), with no receipt on the pull request. At most ${repos.anyPublicRepo.maxEthPerBounty} ETH per bounty.`
+        : `Nobody yet: Mergit's agent does not pay in ${issue.owner}/${issue.repo}. Do not fund it with Mergit's agent as verifier; connect the repository first (${SITE}/start).`,
+    where_it_pays: repos.source,
     reward_eth: monto,
     already_funded: ya,
     who_signs: "The user, in their own wallet, on that page. Do not try to sign or send this transaction yourself.",

@@ -60,7 +60,8 @@ export async function logsOf(address) {
     for (const it of d.items || []) {
       if (!it.decoded) continue;
       const p = Object.fromEntries(it.decoded.parameters.map((x) => [x.name, x.value]));
-      out.push({ kind: it.decoded.method_call.split("(")[0], tx: it.transaction_hash, ...p });
+      // `transaction_hash` a veces llega vacío; el bloque y su hora llegan siempre.
+      out.push({ kind: it.decoded.method_call.split("(")[0], tx: it.transaction_hash, block: it.block_number ?? null, at: it.block_timestamp ?? null, ...p });
     }
     params = d.next_page_params;
     if (!params) return out;
@@ -102,6 +103,10 @@ export async function listBounties({ address: solo } = {}) {
         amount: String(e.amount ?? "0"),
         deadline: Number(e.deadline || 0),
         uri: String(e.metadataURI || ""),
+        // Cuándo se publicó: la hora del bloque (segundos), o el bloque para leerla.
+        postedAt: e.at ? Math.floor(Date.parse(e.at) / 1000) : null,
+        block: e.block ?? null,
+        tx: e.tx || null,
         closed: cerrados.has(String(e.bountyId)),
       });
     }

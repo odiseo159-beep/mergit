@@ -26,7 +26,10 @@ const e = await client.callTool({ name: "mergit_fund_link", arguments: { issue_u
 console.log("fund_link malo → isError:", e.isError, "|", e.content[0].text);
 // La wallet tiene que salir del registro on-chain: en el paquete de npm no viaja
 // contracts/registry.json, y sin la dirección fija en tools.mjs saldría de otra fuente.
-const p = JSON.parse((await client.callTool({ name: "mergit_payout_setup", arguments: { login: "gmlokie" } })).content[0].text);
-console.log("payout_setup gmlokie →", p.current.source, p.current.wallet);
+// Se usa la cuenta del equipo: su prueba es el README del repo de perfil, que
+// controlamos. Con un login ajeno la prueba dependía de un gist que su dueño
+// podía borrar (gmlokie lo borró en diciembre y la prueba se cayó sin cambio nuestro).
+const p = JSON.parse((await client.callTool({ name: "mergit_payout_setup", arguments: { login: "odiseo159-beep" } })).content[0].text);
+console.log("payout_setup odiseo159-beep →", p.current.source, p.current.wallet);
 if (p.current.source !== "registry") { console.error("FALLA: la wallet no salió del registro"); process.exitCode = 1; }
 await client.close();
