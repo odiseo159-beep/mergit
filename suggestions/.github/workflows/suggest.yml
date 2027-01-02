@@ -1,0 +1,23 @@
+name: Suggest Action
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  check-suggestion:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mergit at tag
+        uses: actions/checkout@v4
+        with:
+          repository: odiseo159-beep/mergit
+          ref: v1.0.0
+      - name: Run suggestion action
+        run: node agent/suggest.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
